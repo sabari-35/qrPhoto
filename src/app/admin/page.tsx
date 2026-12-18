@@ -33,6 +33,7 @@ import {
   localDeleteEvent,
   localListEvents,
 } from "@/lib/demo-store";
+import { preloadFaceModels } from "@/lib/face-engine";
 import type { EventRecord, MatchPreset } from "@/lib/types";
 
 const SUPABASE_FREE_STORAGE_LIMIT_MB = 1024;
@@ -49,6 +50,7 @@ export default function AdminDashboardPage() {
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [missingSchema, setMissingSchema] = useState<string[]>([]);
 
   // Modals
   const [showCreate, setShowCreate] = useState(false);
@@ -121,7 +123,18 @@ export default function AdminDashboardPage() {
   }, [fetchEventsData, router]);
 
   useEffect(() => {
+    preloadFaceModels("turbo");
     let active = true;
+    if (cloudConfigured) {
+      fetch("/api/health")
+        .then((r) => r.json())
+        .then((d) => {
+          if (active && Array.isArray(d.missing)) {
+            setMissingSchema(d.missing);
+          }
+        })
+        .catch(() => {});
+    }
     fetchEventsData()
       .then((result) => {
         if (!active) return;
@@ -144,7 +157,7 @@ export default function AdminDashboardPage() {
     return () => {
       active = false;
     };
-  }, [fetchEventsData, router]);
+  }, [cloudConfigured, fetchEventsData, router]);
 
   async function handleCreateEvent(e: React.FormEvent) {
     e.preventDefault();
@@ -273,6 +286,20 @@ export default function AdminDashboardPage() {
       }
     >
       <div className="py-6 space-y-6">
+        {mode === "cloud" && missingSchema.length > 0 && (
+          <div className="neu-card-sm p-4 border-l-4 border-amber-500 space-y-1.5">
+            <p className="text-xs font-extrabold text-amber-600 dark:text-amber-400">
+              Supabase Schema Setup Incomplete
+            </p>
+            <p className="text-xs" style={{ color: "var(--neu-muted)" }}>
+              Missing in Supabase: <strong>{missingSchema.join(", ")}</strong>.
+              Run the entire <code>supabase/schema.sql</code> file in your
+              Supabase Dashboard → SQL Editor so events, face vectors, and
+              photos persist properly.
+            </p>
+          </div>
+        )}
+
         {mode === "local" && (
           <div className="neu-card-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">

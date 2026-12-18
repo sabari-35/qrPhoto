@@ -86,18 +86,33 @@ export function MatchedGallery({
     setZipping(true);
     try {
       const filesMap: Record<string, Uint8Array> = {};
-      for (let i = 0; i < photos.length; i++) {
-        setZipProgress(`Bundling ${i + 1}/${photos.length}...`);
-        const photo = photos[i];
-        const res = await fetch(photo.hd_url);
-        const buf = await res.arrayBuffer();
-        const baseName =
-          photo.original_name || `photo-${String(i + 1).padStart(3, "0")}.jpg`;
-        const safeName = filesMap[baseName] ? `${i + 1}-${baseName}` : baseName;
-        filesMap[safeName] = new Uint8Array(buf);
+      const BATCH_SIZE = 6;
+      let downloaded = 0;
+
+      for (let i = 0; i < photos.length; i += BATCH_SIZE) {
+        const batch = photos.slice(i, i + BATCH_SIZE);
+        setZipProgress(
+          `Fetching ${Math.min(i + BATCH_SIZE, photos.length)}/${photos.length}...`
+        );
+        await Promise.all(
+          batch.map(async (photo, offset) => {
+            const idx = i + offset;
+            const res = await fetch(photo.hd_url);
+            const buf = await res.arrayBuffer();
+            const baseName =
+              photo.original_name ||
+              `photo-${String(idx + 1).padStart(3, "0")}.jpg`;
+            const safeName = filesMap[baseName]
+              ? `${idx + 1}-${baseName}`
+              : baseName;
+            filesMap[safeName] = new Uint8Array(buf);
+            downloaded += 1;
+            setZipProgress(`Fetched ${downloaded}/${photos.length}...`);
+          })
+        );
       }
 
-      setZipProgress("Compressing ZIP...");
+      setZipProgress("Packing ZIP...");
       const zipped = zipSync(filesMap, { level: 1 });
       const blob = new Blob([new Uint8Array(zipped)], {
         type: "application/zip",
@@ -244,6 +259,8 @@ export function MatchedGallery({
                 <img
                   src={photo.thumb_url}
                   alt={photo.original_name || `Matched photo ${idx + 1}`}
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                 />
                 <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-black/65 text-white backdrop-blur-sm">

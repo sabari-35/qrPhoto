@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useState } from "react";
-import { useRouter } from "next/navigation";
+import React, { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowRight,
   Camera,
+  CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
@@ -25,10 +26,31 @@ type PortalTab = "photographer" | "guest";
 type GuestSubMode = "event" | "pass";
 
 export default function HomePage() {
+  return (
+    <Suspense
+      fallback={
+        <ThemeShell subtitle="SMART EVENT GALLERY & FACE QR">
+          <div className="w-full max-w-[460px] mx-auto my-auto neu-card p-8 text-center text-sm font-bold">
+            Loading Imagekit portal...
+          </div>
+        </ThemeShell>
+      }
+    >
+      <HomePortalContent />
+    </Suspense>
+  );
+}
+
+function HomePortalContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const supabaseReady = isSupabaseConfigured();
 
-  const [activeTab, setActiveTab] = useState<PortalTab>("guest");
+  const initialTab =
+    searchParams.get("tab") === "photographer" ? "photographer" : "guest";
+  const nextPath = searchParams.get("next") || "/admin";
+
+  const [activeTab, setActiveTab] = useState<PortalTab>(initialTab);
   const [guestMode, setGuestMode] = useState<GuestSubMode>("event");
 
   // Guest Event Access state
@@ -43,10 +65,43 @@ export default function HomePage() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [studioName, setStudioName] = useState("");
+  const [setupKey, setSetupKey] = useState("");
+  const [needsSetupKey, setNeedsSetupKey] = useState(false);
+  const [hasAdminUser, setHasAdminUser] = useState<boolean | null>(null);
+  const [schemaReady, setSchemaReady] = useState<boolean | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      const remembered = localStorage.getItem("imagekit_admin_email");
+      if (active && remembered) setEmail(remembered);
+    });
+
+    if (!supabaseReady) {
+      return () => {
+        active = false;
+      };
+    }
+
+    fetch("/api/health")
+      .then((r) => r.json())
+      .then((d) => {
+        if (!active) return;
+        setHasAdminUser(Boolean(d.hasAdminUser));
+        setSchemaReady(Boolean(d.schemaReady));
+        if (d.hasAdminUser === false) {
+          setAuthMode("signup");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [supabaseReady]);
 
   function extractSlug(raw: string): string {
     const trimmed = raw.trim();
@@ -112,26 +167,41 @@ export default function HomePage() {
 
     setLoading(true);
     try {
+      localStorage.setItem("imagekit_admin_email", email.trim());
+
       if (authMode === "signup") {
-        const { error: signUpErr } = await supabase.auth.signUp({
+        const res = await fetch("/api/auth/admin-register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: email.trim(),
+            password,
+            studioName: studioName.trim() || "Imagekit Studio",
+            setupKey: setupKey.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (data.requiresSetupKey) setNeedsSetupKey(true);
+          throw new Error(data.error || "Could not create studio account");
+        }
+
+        // Auto sign-in immediately after instant admin registration
+        const { error: signInErr } = await supabase.auth.signInWithPassword({
           email: email.trim(),
           password,
-          options: {
-            data: { studio_name: studioName.trim() || "Imagekit Studio" },
-          },
         });
-        if (signUpErr) throw signUpErr;
-        setInfo(
-          "Account created! Check your inbox if email confirmation is enabled, or sign in now."
-        );
-        setAuthMode("signin");
+        if (signInErr) throw signInErr;
+        router.push(nextPath);
+        router.refresh();
       } else {
         const { error: signInErr } = await supabase.auth.signInWithPassword({
           email: email.trim(),
           password,
         });
         if (signInErr) throw signInErr;
-        router.push("/admin");
+        router.push(nextPath);
+        router.refresh();
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed");
@@ -153,7 +223,7 @@ export default function HomePage() {
                 setError(null);
                 setInfo(null);
               }}
-              className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all ${
+              className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
                 activeTab === "photographer" ? "neu-tab-active" : ""
               }`}
               style={{
@@ -164,7 +234,7 @@ export default function HomePage() {
               }}
             >
               <ShieldCheck className="w-4 h-4 shrink-0" />
-              <span>Photographer</span>
+              <span>Admin Login</span>
             </button>
             <button
               type="button"
@@ -173,7 +243,7 @@ export default function HomePage() {
                 setError(null);
                 setInfo(null);
               }}
-              className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all ${
+              className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
                 activeTab === "guest" ? "neu-tab-active" : ""
               }`}
               style={{
@@ -207,7 +277,7 @@ export default function HomePage() {
                   onClick={() =>
                     setGuestMode(guestMode === "event" ? "pass" : "event")
                   }
-                  className="neu-pill px-3 py-1.5 text-[11px] font-bold shrink-0 flex items-center gap-1.5"
+                  className="neu-pill px-3 py-1.5 text-[11px] font-bold shrink-0 flex items-center gap-1.5 cursor-pointer"
                   style={{ color: "var(--accent-orange)" }}
                 >
                   <Ticket className="w-3.5 h-3.5" />
@@ -268,7 +338,7 @@ export default function HomePage() {
                       <button
                         type="button"
                         onClick={() => setShowPin((v) => !v)}
-                        className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1"
+                        className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1 cursor-pointer"
                         style={{ color: "var(--neu-muted)" }}
                         aria-label={showPin ? "Hide passcode" : "Show passcode"}
                       >
@@ -335,32 +405,53 @@ export default function HomePage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => router.push("/admin")}
+                  onClick={() => setActiveTab("photographer")}
                   className="font-bold hover:underline cursor-pointer"
                   style={{ color: "var(--accent-orange)" }}
                 >
-                  Open Studio →
+                  Admin Login →
                 </button>
               </div>
             </form>
           ) : (
             <form onSubmit={handlePhotographerSubmit} className="space-y-5">
-              <div>
-                <h2 className="text-xl font-extrabold tracking-tight">
-                  {supabaseReady
-                    ? authMode === "signin"
-                      ? "Studio Admin Access"
-                      : "Create Studio Account"
-                    : "Local Studio Sandbox"}
-                </h2>
-                <p
-                  className="text-xs mt-1"
-                  style={{ color: "var(--neu-muted)" }}
-                >
-                  {supabaseReady
-                    ? "Manage events, generate QR posters & index faces"
-                    : "Supabase keys not set yet — test full AI face matching locally"}
-                </p>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-xl font-extrabold tracking-tight">
+                    {supabaseReady
+                      ? authMode === "signin"
+                        ? "Studio Admin Access"
+                        : hasAdminUser === false
+                        ? "First-Time Studio Setup"
+                        : "Register Studio Admin"
+                      : "Local Studio Sandbox"}
+                  </h2>
+                  <p
+                    className="text-xs mt-1"
+                    style={{ color: "var(--neu-muted)" }}
+                  >
+                    {supabaseReady
+                      ? authMode === "signin"
+                        ? "Sign in to persist events & photos to Supabase"
+                        : "Create your persistent studio admin credentials"
+                      : "Restart dev server if you just added .env credentials"}
+                  </p>
+                </div>
+
+                {supabaseReady && (
+                  <span
+                    className="neu-pill px-2.5 py-1 text-[10px] font-bold flex items-center gap-1 shrink-0"
+                    style={{
+                      color:
+                        schemaReady === false
+                          ? "#f59e0b"
+                          : "#10b981",
+                    }}
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    {schemaReady === false ? "SQL Needed" : "Cloud Ready"}
+                  </span>
+                )}
               </div>
 
               {supabaseReady ? (
@@ -397,7 +488,7 @@ export default function HomePage() {
                       className="block text-[11px] font-bold uppercase tracking-[0.12em] mb-2"
                       style={{ color: "var(--neu-muted)" }}
                     >
-                      STUDIO EMAIL
+                      ADMIN EMAIL
                     </label>
                     <div className="relative">
                       <Mail
@@ -433,13 +524,13 @@ export default function HomePage() {
                         type={showPassword ? "text" : "password"}
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="••••••"
+                        placeholder="Min 6 characters"
                         className="neu-input w-full pl-10 pr-11 py-3 text-sm font-medium"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((v) => !v)}
-                        className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1"
+                        className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1 cursor-pointer"
                         style={{ color: "var(--neu-muted)" }}
                         aria-label={
                           showPassword ? "Hide password" : "Show password"
@@ -453,17 +544,43 @@ export default function HomePage() {
                       </button>
                     </div>
                   </div>
+
+                  {authMode === "signup" && needsSetupKey && (
+                    <div>
+                      <label
+                        htmlFor="setup-key"
+                        className="block text-[11px] font-bold uppercase tracking-[0.12em] mb-2"
+                        style={{ color: "var(--neu-muted)" }}
+                      >
+                        STUDIO SETUP KEY (IMAGEKIT_PASS_SECRET)
+                      </label>
+                      <div className="relative">
+                        <KeyRound
+                          className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2"
+                          style={{ color: "var(--neu-muted)" }}
+                        />
+                        <input
+                          id="setup-key"
+                          type="password"
+                          value={setupKey}
+                          onChange={(e) => setSetupKey(e.target.value)}
+                          placeholder="Required for additional admins"
+                          className="neu-input w-full pl-10 pr-4 py-3 text-sm font-medium"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="neu-track p-4 text-xs leading-relaxed space-y-1.5">
                   <p className="font-bold text-orange-500">
-                    Instant Local AI Mode Ready
+                    Local AI Sandbox Mode
                   </p>
                   <p style={{ color: "var(--neu-muted)" }}>
-                    Create events, generate printable QR codes, upload photos
-                    with in-browser AI face detection, and test guest selfie
-                    matching right away. Add <code>.env.local</code> anytime to
-                    sync to Supabase Cloud.
+                    Supabase client keys were not detected in the browser bundle.
+                    If you just added <code>.env</code>, restart{" "}
+                    <code>npm run dev</code> so Next.js loads them, or launch
+                    Local Sandbox below to test locally.
                   </p>
                 </div>
               )}
@@ -486,12 +603,14 @@ export default function HomePage() {
               >
                 <span>
                   {loading
-                    ? "Signing in..."
+                    ? authMode === "signup"
+                      ? "Creating & Signing In..."
+                      : "Signing In..."
                     : supabaseReady
                     ? authMode === "signin"
                       ? "Sign In to Studio"
-                      : "Create Studio Account"
-                    : "Launch Studio Dashboard"}
+                      : "Create Admin & Enter Studio"
+                    : "Launch Studio Sandbox"}
                 </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
@@ -500,15 +619,17 @@ export default function HomePage() {
                 <div className="text-center pt-1">
                   <button
                     type="button"
-                    onClick={() =>
-                      setAuthMode(authMode === "signin" ? "signup" : "signin")
-                    }
+                    onClick={() => {
+                      setAuthMode(authMode === "signin" ? "signup" : "signin");
+                      setError(null);
+                      setInfo(null);
+                    }}
                     className="text-xs font-bold hover:underline cursor-pointer"
                     style={{ color: "var(--accent-orange)" }}
                   >
                     {authMode === "signin"
-                      ? "New photographer? Create a free studio account"
-                      : "Already registered? Sign in instead"}
+                      ? "First time? Create studio admin credentials"
+                      : "Already have studio credentials? Sign in"}
                   </button>
                 </div>
               )}
@@ -516,13 +637,12 @@ export default function HomePage() {
           )}
         </div>
 
-        {/* Bottom feature pills */}
         <div
           className="mt-6 flex flex-wrap items-center justify-center gap-2.5 text-[11px] font-semibold"
           style={{ color: "var(--neu-muted)" }}
         >
-          <span className="neu-pill px-3 py-1.5">100% Free Vercel + Supabase</span>
-          <span className="neu-pill px-3 py-1.5">On-Device Face AI</span>
+          <span className="neu-pill px-3 py-1.5">Turbo On-Device Face AI</span>
+          <span className="neu-pill px-3 py-1.5">Persistent Supabase Cloud</span>
           <span className="neu-pill px-3 py-1.5">Zero-Leakage QR Privacy</span>
         </div>
       </div>

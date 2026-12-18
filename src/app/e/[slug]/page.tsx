@@ -19,6 +19,7 @@ import { MatchedGallery } from "@/components/MatchedGallery";
 import {
   ensureFaceModelsLoaded,
   extractSelfieEmbedding,
+  preloadFaceModels,
 } from "@/lib/face-engine";
 import { isSupabaseConfigured } from "@/lib/supabase/client";
 import {
@@ -105,6 +106,7 @@ function GuestEventContent({
   }, []);
 
   useEffect(() => {
+    preloadFaceModels("turbo");
     let active = true;
 
     async function fetchEvent() {

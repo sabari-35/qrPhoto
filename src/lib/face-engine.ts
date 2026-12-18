@@ -3,9 +3,12 @@
 import type { ExtractedFace } from "./types";
 
 type FaceApiModule = typeof import("@vladmandic/face-api");
+export type DetectionSpeedMode = "turbo" | "group";
 
 let faceApiPromise: Promise<FaceApiModule> | null = null;
-let modelsLoadedPromise: Promise<void> | null = null;
+let turboLoadedPromise: Promise<void> | null = null;
+let groupLoadedPromise: Promise<void> | null = null;
+let warmedUp = false;
 
 async function getFaceApi(): Promise<FaceApiModule> {
   if (!faceApiPromise) {
@@ -14,65 +17,81 @@ async function getFaceApi(): Promise<FaceApiModule> {
   return faceApiPromise;
 }
 
+async function warmupShaders(faceapi: FaceApiModule): Promise<void> {
+  if (warmedUp) return;
+  warmedUp = true;
+  try {
+    const c = document.createElement("canvas");
+    c.width = 64;
+    c.height = 64;
+    await faceapi.detectAllFaces(
+      c,
+      new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.5 })
+    );
+  } catch {
+    // Ignore warmup failures on headless contexts
+  }
+}
+
 export async function ensureFaceModelsLoaded(
-  onProgress?: (label: string) => void
+  onProgress?: (label: string) => void,
+  mode: DetectionSpeedMode = "turbo"
 ): Promise<FaceApiModule> {
   const faceapi = await getFaceApi();
-  if (!modelsLoadedPromise) {
-    modelsLoadedPromise = (async () => {
-      onProgress?.("Loading face detector...");
-      await faceapi.nets.ssdMobilenetv1.loadFromUri("/models");
-      onProgress?.("Loading landmark aligner...");
-      await faceapi.nets.faceLandmark68Net.loadFromUri("/models");
-      onProgress?.("Loading 128-D face recognition engine...");
-      await faceapi.nets.faceRecognitionNet.loadFromUri("/models");
+
+  if (mode === "turbo") {
+    if (!turboLoadedPromise) {
+      turboLoadedPromise = (async () => {
+        onProgress?.("Loading fast face detector...");
+        await Promise.all([
+          faceapi.nets.tinyFaceDetector.loadFromUri("/models"),
+          faceapi.nets.faceLandmark68TinyNet.loadFromUri("/models"),
+          faceapi.nets.faceRecognitionNet.loadFromUri("/models"),
+        ]);
+        await warmupShaders(faceapi);
+      })();
+    }
+    await turboLoadedPromise;
+    return faceapi;
+  }
+
+  if (!groupLoadedPromise) {
+    groupLoadedPromise = (async () => {
+      onProgress?.("Loading high-recall group detector...");
+      await Promise.all([
+        faceapi.nets.ssdMobilenetv1.loadFromUri("/models"),
+        faceapi.nets.faceLandmark68Net.loadFromUri("/models"),
+        faceapi.nets.faceRecognitionNet.loadFromUri("/models"),
+      ]);
+      await warmupShaders(faceapi);
     })();
   }
-  await modelsLoadedPromise;
+  await groupLoadedPromise;
   return faceapi;
 }
 
-async function renderToCanvas(
-  source: Blob | HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+export function preloadFaceModels(mode: DetectionSpeedMode = "turbo"): void {
+  if (typeof window === "undefined") return;
+  void ensureFaceModelsLoaded(undefined, mode).catch(() => {});
+}
+
+function drawResized(
+  source: ImageBitmap | HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+  srcWidth: number,
+  srcHeight: number,
   maxDimension: number
-): Promise<{ canvas: HTMLCanvasElement; width: number; height: number }> {
-  let srcWidth = 0;
-  let srcHeight = 0;
-  let bitmap: ImageBitmap | null = null;
-
-  if (source instanceof Blob) {
-    bitmap = await createImageBitmap(source);
-    srcWidth = bitmap.width;
-    srcHeight = bitmap.height;
-  } else if (source instanceof HTMLVideoElement) {
-    srcWidth = source.videoWidth || 640;
-    srcHeight = source.videoHeight || 480;
-  } else if (source instanceof HTMLImageElement) {
-    srcWidth = source.naturalWidth || source.width;
-    srcHeight = source.naturalHeight || source.height;
-  } else {
-    srcWidth = source.width;
-    srcHeight = source.height;
-  }
-
+): { canvas: HTMLCanvasElement; width: number; height: number } {
   const scale = Math.min(1, maxDimension / Math.max(srcWidth, srcHeight));
-  const targetWidth = Math.max(1, Math.round(srcWidth * scale));
-  const targetHeight = Math.max(1, Math.round(srcHeight * scale));
+  const width = Math.max(1, Math.round(srcWidth * scale));
+  const height = Math.max(1, Math.round(srcHeight * scale));
 
   const canvas = document.createElement("canvas");
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
-  const ctx = canvas.getContext("2d");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) throw new Error("Canvas 2D context unavailable");
-
-  if (bitmap) {
-    ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
-    bitmap.close();
-  } else {
-    ctx.drawImage(source as CanvasImageSource, 0, 0, targetWidth, targetHeight);
-  }
-
-  return { canvas, width: targetWidth, height: targetHeight };
+  ctx.drawImage(source as CanvasImageSource, 0, 0, width, height);
+  return { canvas, width, height };
 }
 
 function canvasToBlob(
@@ -92,35 +111,63 @@ function canvasToBlob(
   });
 }
 
-export async function processEventPhoto(file: File): Promise<{
+export async function processEventPhoto(
+  file: File,
+  mode: DetectionSpeedMode = "turbo"
+): Promise<{
   hdBlob: Blob;
   thumbBlob: Blob;
   width: number;
   height: number;
   faces: ExtractedFace[];
 }> {
-  const faceapi = await ensureFaceModelsLoaded();
-
-  const [hdRender, thumbRender, aiRender] = await Promise.all([
-    renderToCanvas(file, 2048),
-    renderToCanvas(file, 380),
-    renderToCanvas(file, 1120),
+  const [faceapi, bitmap] = await Promise.all([
+    ensureFaceModelsLoaded(undefined, mode),
+    createImageBitmap(file),
   ]);
+
+  let hdRender: { canvas: HTMLCanvasElement; width: number; height: number };
+  let thumbRender: { canvas: HTMLCanvasElement; width: number; height: number };
+  let aiRender: { canvas: HTMLCanvasElement; width: number; height: number };
+
+  try {
+    const srcW = bitmap.width;
+    const srcH = bitmap.height;
+    hdRender = drawResized(bitmap, srcW, srcH, 2048);
+    thumbRender = drawResized(bitmap, srcW, srcH, 360);
+    aiRender = drawResized(bitmap, srcW, srcH, mode === "turbo" ? 960 : 1200);
+  } finally {
+    bitmap.close();
+  }
+
+  const detectPromise =
+    mode === "turbo"
+      ? faceapi
+          .detectAllFaces(
+            aiRender.canvas,
+            new faceapi.TinyFaceDetectorOptions({
+              inputSize: 512,
+              scoreThreshold: 0.45,
+            })
+          )
+          .withFaceLandmarks(true)
+          .withFaceDescriptors()
+      : faceapi
+          .detectAllFaces(
+            aiRender.canvas,
+            new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 })
+          )
+          .withFaceLandmarks()
+          .withFaceDescriptors();
 
   const [hdBlob, thumbBlob, detections] = await Promise.all([
     canvasToBlob(hdRender.canvas, "image/jpeg", 0.84),
     canvasToBlob(thumbRender.canvas, "image/webp", 0.78),
-    faceapi
-      .detectAllFaces(
-        aiRender.canvas,
-        new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 })
-      )
-      .withFaceLandmarks()
-      .withFaceDescriptors(),
+    detectPromise,
   ]);
 
   const faces: ExtractedFace[] = detections
-    .filter((d) => d.detection.box.width >= 26 && d.detection.box.height >= 26)
+    .filter((d) => d.detection.box.width >= 24 && d.detection.box.height >= 24)
     .map((d) => ({
       embedding: Array.from(d.descriptor),
       detScore: Number(d.detection.score.toFixed(4)),
@@ -144,15 +191,36 @@ export async function processEventPhoto(file: File): Promise<{
 export async function extractSelfieEmbedding(
   source: HTMLVideoElement | HTMLCanvasElement | Blob
 ): Promise<{ embedding: number[]; detScore: number }> {
-  const faceapi = await ensureFaceModelsLoaded();
-  const { canvas } = await renderToCanvas(source, 720);
+  const faceapi = await ensureFaceModelsLoaded(undefined, "turbo");
+
+  let canvas: HTMLCanvasElement;
+  if (source instanceof Blob) {
+    const bitmap = await createImageBitmap(source);
+    try {
+      canvas = drawResized(bitmap, bitmap.width, bitmap.height, 512).canvas;
+    } finally {
+      bitmap.close();
+    }
+  } else if (source instanceof HTMLVideoElement) {
+    canvas = drawResized(
+      source,
+      source.videoWidth || 640,
+      source.videoHeight || 480,
+      512
+    ).canvas;
+  } else {
+    canvas = drawResized(source, source.width, source.height, 512).canvas;
+  }
 
   const detections = await faceapi
     .detectAllFaces(
       canvas,
-      new faceapi.SsdMobilenetv1Options({ minConfidence: 0.55 })
+      new faceapi.TinyFaceDetectorOptions({
+        inputSize: 320,
+        scoreThreshold: 0.45,
+      })
     )
-    .withFaceLandmarks()
+    .withFaceLandmarks(true)
     .withFaceDescriptors();
 
   if (!detections || detections.length === 0) {
@@ -161,7 +229,6 @@ export async function extractSelfieEmbedding(
     );
   }
 
-  // Pick the largest foreground face (area = width * height)
   const sorted = [...detections].sort((a, b) => {
     const areaA = a.detection.box.width * a.detection.box.height;
     const areaB = b.detection.box.width * b.detection.box.height;
@@ -169,7 +236,7 @@ export async function extractSelfieEmbedding(
   });
 
   const primary = sorted[0];
-  if (primary.detection.score < 0.62) {
+  if (primary.detection.score < 0.5) {
     throw new Error(
       "Face lighting is a bit low. Please hold steady in brighter light."
     );

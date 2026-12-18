@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Cpu,
@@ -9,8 +9,14 @@ import {
   Sparkles,
   UploadCloud,
   X,
+  Zap,
 } from "lucide-react";
-import { ensureFaceModelsLoaded, processEventPhoto } from "@/lib/face-engine";
+import {
+  ensureFaceModelsLoaded,
+  preloadFaceModels,
+  processEventPhoto,
+  type DetectionSpeedMode,
+} from "@/lib/face-engine";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
 import { localSavePhoto } from "@/lib/demo-store";
 import type { EventRecord } from "@/lib/types";
@@ -32,13 +38,19 @@ export function EventUploadModal({
 }: EventUploadModalProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [files, setFiles] = useState<File[]>([]);
+  const [speedMode, setSpeedMode] = useState<DetectionSpeedMode>("turbo");
   const [processing, setProcessing] = useState(false);
   const [statusText, setStatusText] = useState("");
   const [doneCount, setDoneCount] = useState(0);
   const [facesIndexed, setFacesIndexed] = useState(0);
   const [totalBytes, setTotalBytes] = useState(0);
+  const [throughput, setThroughput] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [finished, setFinished] = useState(false);
+
+  useEffect(() => {
+    preloadFaceModels(speedMode);
+  }, [speedMode]);
 
   function handleSelectFiles(fileList: FileList | null) {
     if (!fileList) return;
@@ -50,88 +62,120 @@ export function EventUploadModal({
     setError(null);
   }
 
+  async function uploadSingleProcessed(
+    file: File,
+    processed: Awaited<ReturnType<typeof processEventPhoto>>,
+    supabase: ReturnType<typeof createBrowserSupabaseClient>
+  ) {
+    if (mode === "cloud" && supabase && userId) {
+      const photoKey = crypto.randomUUID();
+      const hdPath = `${userId}/${event.id}/hd/${photoKey}.jpg`;
+      const thumbPath = `${userId}/${event.id}/thumb/${photoKey}.webp`;
+
+      const [hdUpload, thumbUpload] = await Promise.all([
+        supabase.storage
+          .from("event-photos")
+          .upload(hdPath, processed.hdBlob, {
+            contentType: "image/jpeg",
+            upsert: false,
+          }),
+        supabase.storage
+          .from("event-photos")
+          .upload(thumbPath, processed.thumbBlob, {
+            contentType: "image/webp",
+            upsert: false,
+          }),
+      ]);
+
+      if (hdUpload.error) throw new Error(hdUpload.error.message);
+      if (thumbUpload.error) throw new Error(thumbUpload.error.message);
+
+      const res = await fetch(`/api/events/${event.slug}/index-photo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          storagePathHd: hdPath,
+          storagePathThumb: thumbPath,
+          originalName: file.name,
+          width: processed.width,
+          height: processed.height,
+          sizeBytes: processed.hdBlob.size + processed.thumbBlob.size,
+          faces: processed.faces,
+        }),
+      });
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        throw new Error(payload.error || "Failed to save face index");
+      }
+    } else {
+      await localSavePhoto({
+        eventId: event.id,
+        hdBlob: processed.hdBlob,
+        thumbBlob: processed.thumbBlob,
+        originalName: file.name,
+        width: processed.width,
+        height: processed.height,
+        faces: processed.faces,
+      });
+    }
+  }
+
   async function startBatchIndexing() {
     if (files.length === 0) return;
     setProcessing(true);
     setDoneCount(0);
     setFacesIndexed(0);
     setTotalBytes(0);
+    setThroughput("");
     setError(null);
     setFinished(false);
 
+    const startedAt = performance.now();
+
     try {
-      await ensureFaceModelsLoaded((msg) => setStatusText(msg));
+      await ensureFaceModelsLoaded((msg) => setStatusText(msg), speedMode);
       const supabase = mode === "cloud" ? createBrowserSupabaseClient() : null;
 
+      let completed = 0;
       let localFaces = 0;
       let localBytes = 0;
+      const inFlightUploads = new Set<Promise<void>>();
+      const MAX_CONCURRENT_UPLOADS = 3;
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        setStatusText(
-          `Scanning & compressing ${i + 1}/${files.length}: ${file.name}`
+        setStatusText(`AI scanning ${i + 1}/${files.length}: ${file.name}`);
+
+        const processed = await processEventPhoto(file, speedMode);
+        const facesInPhoto = processed.faces.length;
+        const bytesInPhoto = processed.hdBlob.size + processed.thumbBlob.size;
+
+        const uploadTask = uploadSingleProcessed(file, processed, supabase).then(
+          () => {
+            completed += 1;
+            localFaces += facesInPhoto;
+            localBytes += bytesInPhoto;
+            const elapsedSec = Math.max(
+              0.2,
+              (performance.now() - startedAt) / 1000
+            );
+            setDoneCount(completed);
+            setFacesIndexed(localFaces);
+            setTotalBytes(localBytes);
+            setThroughput(`${(completed / elapsedSec).toFixed(1)} photos/s`);
+          }
         );
 
-        const processed = await processEventPhoto(file);
-        localFaces += processed.faces.length;
-        localBytes += processed.hdBlob.size + processed.thumbBlob.size;
+        inFlightUploads.add(uploadTask);
+        uploadTask.finally(() => inFlightUploads.delete(uploadTask));
 
-        if (mode === "cloud" && supabase && userId) {
-          const photoKey = `${crypto.randomUUID()}`;
-          const hdPath = `${userId}/${event.id}/hd/${photoKey}.jpg`;
-          const thumbPath = `${userId}/${event.id}/thumb/${photoKey}.webp`;
-
-          const [hdUpload, thumbUpload] = await Promise.all([
-            supabase.storage
-              .from("event-photos")
-              .upload(hdPath, processed.hdBlob, {
-                contentType: "image/jpeg",
-                upsert: false,
-              }),
-            supabase.storage
-              .from("event-photos")
-              .upload(thumbPath, processed.thumbBlob, {
-                contentType: "image/webp",
-                upsert: false,
-              }),
-          ]);
-
-          if (hdUpload.error) throw new Error(hdUpload.error.message);
-          if (thumbUpload.error) throw new Error(thumbUpload.error.message);
-
-          const res = await fetch(`/api/events/${event.slug}/index-photo`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              storagePathHd: hdPath,
-              storagePathThumb: thumbPath,
-              originalName: file.name,
-              width: processed.width,
-              height: processed.height,
-              sizeBytes: processed.hdBlob.size + processed.thumbBlob.size,
-              faces: processed.faces,
-            }),
-          });
-          if (!res.ok) {
-            const payload = await res.json().catch(() => ({}));
-            throw new Error(payload.error || "Failed to save face index");
-          }
-        } else {
-          await localSavePhoto({
-            eventId: event.id,
-            hdBlob: processed.hdBlob,
-            thumbBlob: processed.thumbBlob,
-            originalName: file.name,
-            width: processed.width,
-            height: processed.height,
-            faces: processed.faces,
-          });
+        if (inFlightUploads.size >= MAX_CONCURRENT_UPLOADS) {
+          await Promise.race(inFlightUploads);
         }
-
-        setDoneCount(i + 1);
-        setFacesIndexed(localFaces);
-        setTotalBytes(localBytes);
       }
+
+      setStatusText("Finalizing concurrent uploads...");
+      await Promise.all(inFlightUploads);
 
       setStatusText("All photos compressed & face vectors indexed!");
       setFinished(true);
@@ -163,12 +207,52 @@ export function EventUploadModal({
 
         <div className="flex items-center gap-2.5 mb-1">
           <UploadCloud className="w-5 h-5 text-orange-500" />
-          <h3 className="text-lg font-extrabold">AI Batch Photo Uploader</h3>
+          <h3 className="text-lg font-extrabold">Turbo AI Photo Uploader</h3>
         </div>
-        <p className="text-xs mb-5" style={{ color: "var(--neu-muted)" }}>
-          Photos are auto-compressed to save free storage & scanned in your
-          browser for 128-D face matching before upload.
+        <p className="text-xs mb-4" style={{ color: "var(--neu-muted)" }}>
+          Single-decode compression + pipelined concurrent uploads with 128-D
+          face indexing.
         </p>
+
+        {/* Speed Mode Toggle */}
+        <div className="mb-4">
+          <div className="neu-track p-1 grid grid-cols-2 gap-1">
+            <button
+              type="button"
+              disabled={processing}
+              onClick={() => setSpeedMode("turbo")}
+              className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
+                speedMode === "turbo" ? "neu-tab-active" : ""
+              }`}
+              style={{
+                color:
+                  speedMode === "turbo"
+                    ? "var(--accent-orange)"
+                    : "var(--neu-muted)",
+              }}
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>Turbo (3x Faster)</span>
+            </button>
+            <button
+              type="button"
+              disabled={processing}
+              onClick={() => setSpeedMode("group")}
+              className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
+                speedMode === "group" ? "neu-tab-active" : ""
+              }`}
+              style={{
+                color:
+                  speedMode === "group"
+                    ? "var(--accent-orange)"
+                    : "var(--neu-muted)",
+              }}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Dense Crowd Recall</span>
+            </button>
+          </div>
+        </div>
 
         <div
           onDragOver={(e) => e.preventDefault()}
@@ -192,7 +276,7 @@ export function EventUploadModal({
             Drop event photos here or click to browse
           </p>
           <p className="text-[11px] mt-1" style={{ color: "var(--neu-muted)" }}>
-            JPEG, PNG, WebP • Resized to 2048px HD (~450 KB avg)
+            JPEG, PNG, WebP • 2048px HD + 360px WebP • 3x concurrent upload
           </p>
         </div>
 
@@ -201,6 +285,7 @@ export function EventUploadModal({
             <div className="flex items-center justify-between text-xs font-bold">
               <span>
                 {files.length} photo{files.length > 1 ? "s" : ""} queued
+                {throughput ? ` · ${throughput}` : ""}
               </span>
               {!processing && !finished && (
                 <button
@@ -228,7 +313,7 @@ export function EventUploadModal({
                   className="flex items-center justify-between text-[11px] font-semibold"
                   style={{ color: "var(--neu-muted)" }}
                 >
-                  <span className="flex items-center gap-1.5 truncate max-w-[70%]">
+                  <span className="flex items-center gap-1.5 truncate max-w-[75%]">
                     {processing ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-500 shrink-0" />
                     ) : (
@@ -282,7 +367,7 @@ export function EventUploadModal({
             style={{ color: "var(--neu-muted)" }}
           >
             <Cpu className="w-3.5 h-3.5 text-orange-500" />
-            <span>On-Device AI (Zero Server Cost)</span>
+            <span>Pre-warmed On-Device AI</span>
           </div>
           {finished ? (
             <button
